@@ -88,6 +88,7 @@ SOLID_TYPES = ("3DSOLID", "BODY", "REGION", "SURFACE", "PLANESURFACE",
                "EXTRUDEDSURFACE", "LOFTEDSURFACE", "REVOLVEDSURFACE",
                "SWEPTSURFACE")
 TOL = 1e-6
+FIT_TOL = 0.5   # mm: max. Abstand Randkante <-> Fläche (genäherte ACIS-Kurven)
 
 
 def log(msg: str) -> None:
@@ -231,11 +232,46 @@ class AcisModel:
     units_mm: float = 1.0
     toks: dict = field(default_factory=dict)
 
+    _subtypes: list | None = None
+
     def reader(self, rec) -> Reader:
         key = id(rec)
         if key not in self.toks:
             self.toks[key] = normalize(rec, self.binary)
         return Reader(self.toks[key])
+
+    def subtypes(self):
+        """ACIS nummeriert alle Subtyp-Blöcke '{ ... }' in Dateireihenfolge
+        (verschachtelte mitgezählt, '{ ref n }' selbst nicht). '{ ref n }'
+        verweist auf Block Nr. n – geteilte Kurven/Flächen werden so nur
+        einmal gespeichert."""
+        if self._subtypes is None:
+            table = []
+            for rec in self.records:
+                t = self.reader(rec).t
+                for k, x in enumerate(t):
+                    if x.kind == "open":
+                        nxt = t[k + 1] if k + 1 < len(t) else None
+                        if not (nxt is not None and nxt.kind == "str"
+                                and nxt.value == "ref"):
+                            table.append((rec, k))
+            self._subtypes = table
+        return self._subtypes
+
+    def resolve(self, r: Reader) -> Reader:
+        """Steht r auf '{ ref n }', einen Leser auf den Block n liefern."""
+        t = r.t
+        i = r.i
+        if (i + 2 < len(t) and t[i].kind == "open" and t[i + 1].kind == "str"
+                and t[i + 1].value == "ref"):
+            n = int(t[i + 2].value)
+            table = self.subtypes()
+            if 0 <= n < len(table):
+                rec, k = table[n]
+                nr = Reader(self.reader(rec).t)
+                nr.i = k
+                return nr
+        return r
 
 
 def load_acis(data, binary: bool) -> AcisModel:
@@ -409,8 +445,9 @@ def make_curve(model: AcisModel, rec):
             return Geom_Circle(ax, R), ("circle", 1.0)
         return Geom_Ellipse(ax, R, R * ratio), ("ellipse", 1.0)
     if name.endswith("intcurve-curve"):
-        r.bool()  # sense
-        return read_bs3_curve(r), ("spline", 1.0)
+        # reversed: Kurvenparameter t entspricht -u der Spline-Daten
+        neg = r.bool()
+        return read_bs3_curve(model.resolve(r)), ("spline", 1.0, neg)
     return None, None
 
 
@@ -458,14 +495,20 @@ def _surface_candidates(model: AcisModel, rec):
         return [Geom_ToroidalSurface(gp_Ax3(P(c), D(n), D(uvo)), abs(R), abs(rr))]
     if name.endswith("spline-surface"):
         r.bool()
-        start = r.i
+        r = model.resolve(r)
+        # Prozedurale Flächen (z.B. Verrundungen 'rb_blend_spl_sur') enthalten
+        # zuerst Hilfskurven; die Flächen-Näherung steht weiter hinten.
+        # Daher jeden Spline-Block probieren und später den passendsten nehmen.
+        starts = [k for k in range(r.i, len(r.t))
+                  if r.t[k].kind == "str" and r.t[k].value in ("nubs", "nurbs")]
         cands = []
-        for swap in (False, True):
-            r.i, r._pending = start, []
-            try:
-                cands.append(read_bs3_surface(r, swap))
-            except Exception:
-                pass
+        for start in starts:
+            for swap in (False, True):
+                r.i, r._pending = start, []
+                try:
+                    cands.append(read_bs3_surface(r, swap))
+                except Exception:
+                    pass
         return cands
     return []
 
@@ -550,7 +593,10 @@ class BodyBuilder:
             return res
 
         # ACIS: bei 'reversed' bezieht sich der Parameterbereich auf die
-        # umgekehrte Kurve -> Kurvenparameter = -t, Startpunkt = end_vertex
+        # umgekehrte Kurve -> Kurvenparameter = -t, Startpunkt = end_vertex.
+        # Eine umgekehrte intcurve wirkt genauso (Parameter -u) -> XOR.
+        if info and len(info) > 2 and info[2]:
+            reversed_ = not reversed_
         if reversed_:
             a, b, Va, Vb, pa, pb = -t2, -t1, V2, V1, p2, p1
         else:
@@ -644,21 +690,27 @@ class BodyBuilder:
 
         surf = None
         if srec is not None:
+            # Punkte entlang aller Randkanten: damit wird geprüft, welche
+            # Flächen-Interpretation wirklich zu den Kanten passt
+            samples = self._edge_samples(wires) or pts
             try:
                 cands = _surface_candidates(self.m, srec)
             except Exception as ex:
                 cands = []
                 self.warn(f"Fläche {rec_type(srec)} nicht lesbar ({ex})")
             if cands:
-                surf = min(cands, key=lambda s: surface_fit(s, pts)) \
+                surf = min(cands, key=lambda s: surface_fit(s, samples)) \
                     if len(cands) > 1 else cands[0]
-                if surface_fit(surf, pts) > 1e-2:
-                    self.warn(f"{rec_type(srec)} passt nicht zu den Kanten – "
-                              "Fläche wird aus Rand interpoliert")
+                # Analytische Flächen sind exakt; Abweichungen stammen von
+                # genäherten Randkurven (ACIS speichert Übergangskurven nur
+                # als Näherung) -> bis FIT_TOL tolerieren
+                if surface_fit(surf, samples) > FIT_TOL:
                     surf = None
-            else:
-                self.warn(f"Flächentyp '{rec_type(srec)}' nicht unterstützt – "
-                          "Fläche wird aus Rand interpoliert")
+            if surf is None and rec_type(srec).endswith("spline-surface"):
+                surf = self._blend_surface(srec, samples)
+            if surf is None:
+                self.warn(f"Flächentyp '{rec_type(srec)}' nicht lesbar – "
+                          "Fläche wird aus dem Rand angenähert")
 
         if surf is None:
             face = self._filling_face(wires)
@@ -674,10 +726,82 @@ class BodyBuilder:
             return None
         return face.Reversed() if f_rev else face
 
+    def _edge_samples(self, wires, n=12):
+        from OCP.BRepAdaptor import BRepAdaptor_Curve
+        from OCP.TopAbs import TopAbs_EDGE
+        pts = []
+        for w in wires:
+            exp = TopExp_Explorer(w, TopAbs_EDGE)
+            while exp.More():
+                try:
+                    ad = BRepAdaptor_Curve(TopoDS.Edge_s(exp.Current()))
+                    a, b = ad.FirstParameter(), ad.LastParameter()
+                    for k in range(n + 1):
+                        p = ad.Value(a + (b - a) * k / n)
+                        pts.append((p.X(), p.Y(), p.Z()))
+                except Exception:
+                    pass
+                exp.Next()
+        return pts
+
+    def _blend_surface(self, srec, samples):
+        """Verrundung mit konstantem Radius ('rolling ball' blend), deren
+        Fläche ACIS nicht speichert: Sie ist ein Rohr mit Radius R um die
+        Bahn des Kugelmittelpunkts. Die Bahn ist eine der im Datensatz
+        enthaltenen Spline-Kurven: die, zu der alle Randpunkte denselben
+        Abstand R haben."""
+        from OCP.GeomFill import GeomFill_Pipe
+        r = self.m.reader(srec)
+        r.ptr()
+        r.bool()
+        r = self.m.resolve(r)
+        toks = r.t
+        if not any(t.kind == "str" and "blend" in t.value for t in toks):
+            return None
+        best = None
+        for k in range(r.i, len(toks)):
+            tk = toks[k]
+            if not (tk.kind == "str" and tk.value in ("nubs", "nurbs")):
+                continue
+            r.i, r._pending = k, []
+            try:
+                crv = read_bs3_curve(r)
+            except Exception:
+                continue
+            ds = []
+            for p in samples:
+                pc = GeomAPI_ProjectPointOnCurve(P(p), crv)
+                if pc.NbPoints() == 0:
+                    ds = None
+                    break
+                ds.append(pc.LowerDistance())
+            if not ds:
+                continue
+            # Radius = größter Abstand: die genäherten Kurven weichen nach
+            # innen ab, die exakten Stellen liegen beim echten Radius
+            R = max(ds)
+            spread = max(ds) - min(ds)
+            if R > 1e-6 and (best is None or spread < best[0]):
+                best = (spread, R, crv)
+        # Bahn und Randkurven sind ACIS-Näherungen -> Streuung tolerieren
+        if best is None or best[0] > min(0.5 * best[1], 2 * FIT_TOL):
+            return None
+        R = best[1]
+        try:
+            pipe = GeomFill_Pipe(best[2], R)
+            pipe.Perform(1e-4, False)
+            surf = pipe.Surface()
+        except Exception:
+            return None
+        if surface_fit(surf, samples) > FIT_TOL:
+            return None
+        return surf
+
     def _filling_face(self, wires):
         try:
             fill = BRepOffsetAPI_MakeFilling()
-            exp = TopExp_Explorer(wires[0], 6)  # TopAbs_EDGE
+            from OCP.TopAbs import TopAbs_EDGE
+            exp = TopExp_Explorer(wires[0], TopAbs_EDGE)
             while exp.More():
                 fill.Add(TopoDS.Edge_s(exp.Current()), GeomAbs_C0)
                 exp.Next()
@@ -708,7 +832,12 @@ class BodyBuilder:
                 frec = sr.ptr()
                 faces = []
                 while frec is not None:
-                    f = self.face(frec)
+                    try:
+                        f = self.face(frec)
+                    except Exception as ex:
+                        f = None
+                        self.warn(f"Eine Fläche konnte nicht erzeugt werden ({ex}) "
+                                  "– Körper wird ohne sie exportiert")
                     if f is not None:
                         faces.append(f)
                     fr = self.m.reader(frec)

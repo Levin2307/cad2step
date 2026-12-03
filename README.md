@@ -49,7 +49,13 @@ python cad2step.py zeichnung.dxf --scale 25.4    # Einheiten-Faktor nach mm erzw
 - Eingabe: DXF (ASCII/binär, ACIS als SAT oder SAB), DWG (über ODA File Converter), SAT/SAB
 - Körper im Modellbereich und in Blöcken (`INSERT`, auch verschachtelt)
 - Flächen: Ebene, Zylinder (auch elliptisch), Kegel, Kugel, Torus, B-Spline (best effort)
-- Kanten: Gerade, Kreis, Ellipse, B-Spline
+- Verrundungen mit konstantem Radius („rolling ball“), für die ACIS keine Fläche speichert:
+  werden als Rohrfläche um die Kugelmittelpunktsbahn neu aufgebaut
+- Kanten: Gerade, Kreis, Ellipse, B-Spline, auch umgekehrt laufende und geteilte
+  (`{ ref n }`) Kurven
+- Genäherte ACIS-Übergangskurven werden bis 0,5 mm Abweichung toleriert
+- Lässt sich eine einzelne Fläche nicht erzeugen, wird der Körper ohne sie exportiert
+  (mit Warnung) statt ganz zu fehlen
 - Einheiten aus `$INSUNITS` (mm, cm, m, Zoll, Fuß)
 
 ## Grenzen
