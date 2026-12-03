@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*.step
+*.stp
+*.dxf
+*.dwg
+*.dwl
+*.dwl2
+*.sat
+*.zip
